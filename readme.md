@@ -102,7 +102,7 @@ The single free Render instance would likely slow down first, since uploads are 
 - **Backend (live):** `https://backend-campusdrive.onrender.com/`
 - **Health check:** `https://backend-campusdrive.onrender.com/health`
 - **GitHub repository:** `https://github.com/ARYANCSE15/campusdrive-cloudproject.git`
-- **Demo video:** `[YOUR VIDEO URL]`
+- **Demo video:** `https://drive.google.com/file/d/1gDE8q6eD4NtF_WDYvcDWJiDmY944fglB/view?usp=sharing`
 
 ## 8. Declaration and AI tools
 
