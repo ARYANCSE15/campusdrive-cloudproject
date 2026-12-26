@@ -6,6 +6,7 @@ const supabase = require("../supabase");
 const authMiddleware = require("../middleware/authMiddleware");
 
 router.use(authMiddleware);
+const { QUOTA_BYTES } = require("../config");
 
 // ======================================
 // HELPERS
@@ -92,7 +93,7 @@ router.post("/", async (req, res) => {
     if (organizationError) {
       console.error("Create organization error:", organizationError);
       return res.status(500).json({
-        error: organizationError.message,
+        error: "Database request failed",
       });
     }
 
@@ -115,7 +116,7 @@ router.post("/", async (req, res) => {
         .eq("id", organization.id);
 
       return res.status(500).json({
-        error: memberError.message,
+        error: "Database request failed",
       });
     }
 
@@ -157,7 +158,7 @@ router.get("/", async (req, res) => {
     if (error) {
       console.error("Get organizations error:", error);
       return res.status(500).json({
-        error: error.message,
+        error: "Database request failed",
       });
     }
 
@@ -169,6 +170,44 @@ router.get("/", async (req, res) => {
       error: "Internal server error",
     });
   }
+});
+
+// ======================================
+// JOIN WITH INVITE CODE (new people join as "member")
+// ======================================
+router.post("/join", async (req, res) => {
+  const code = String(req.body.inviteCode || "").trim().toLowerCase();
+  const { data: organization } = await supabase
+    .from("organizations")
+    .select("id, name")
+    .eq("invite_code", code)
+    .maybeSingle();
+  if (!organization) return res.status(404).json({ error: "Invalid invite code" });
+
+  const { data: existing } = await getMembership(organization.id, req.user.id);
+  if (existing) return res.status(409).json({ error: "You are already in this workspace" });
+
+  const { error } = await supabase
+    .from("members")
+    .insert({ organization_id: organization.id, user_id: req.user.id, role: "member" });
+  if (error) return res.status(500).json({ error: "Could not join workspace" });
+  res.status(201).json({ organization });
+});
+
+// ======================================
+// ACTIVITY LOG (owner, admin, member)
+// ======================================
+router.get("/:organizationId/activity", async (req, res) => {
+  const membership = await verifyOrganizationAccess(req, res, ["owner", "admin", "member"]);
+  if (!membership) return;
+  const { data, error } = await supabase
+    .from("activity_logs")
+    .select("id, user_email, action, file_name, created_at")
+    .eq("organization_id", req.params.organizationId)
+    .order("created_at", { ascending: false })
+    .limit(50);
+  if (error) return res.status(500).json({ error: "Could not load activity" });
+  res.json(data);
 });
 
 // ======================================
@@ -196,9 +235,12 @@ router.get("/:organizationId", async (req, res) => {
     if (organizationError) {
       console.error("Get organization error:", organizationError);
       return res.status(500).json({
-        error: organizationError.message,
+        error: "Database request failed",
       });
     }
+
+    // Only owner and admin may see the invite code
+    if (!["owner", "admin"].includes(membership.role)) delete organization.invite_code;
 
     return res.status(200).json({
       organization,
@@ -412,6 +454,13 @@ router.delete(
         });
       }
 
+      // A removed person's share links stop working too
+      await supabase
+        .from("share_links")
+        .update({ revoked_at: new Date().toISOString() })
+        .eq("organization_id", organizationId)
+        .eq("created_by", memberUserId);
+
       return res.json({
         message: "Member removed successfully",
       });
@@ -424,4 +473,22 @@ router.delete(
   }
 );
 
+// Required API route: GET /api/tenants/:organizationId/usage
+router.usage = [
+  authMiddleware,
+  async (req, res) => {
+    const membership = await verifyOrganizationAccess(req, res); // members of this tenant only
+    if (!membership) return;
+    const { data, error } = await supabase
+      .from("files")
+      .select("file_size")
+      .eq("organization_id", req.params.organizationId);
+    if (error) return res.status(500).json({ error: "Could not load usage" });
+
+    const used = data.reduce((sum, file) => sum + Number(file.file_size), 0);
+    res.json({ used, quota: QUOTA_BYTES, remaining: QUOTA_BYTES - used });
+  },
+];
+
 module.exports = router;
+

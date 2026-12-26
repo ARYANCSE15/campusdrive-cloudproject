@@ -1,4 +1,3 @@
-
 * {
   box-sizing: border-box;
 }
@@ -6,6 +5,9 @@
 html {
   min-width: 320px;
   min-height: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 body {
@@ -16,4 +18,9 @@ body {
 
 #root {
   min-height: 100vh;
+}
+
+::selection {
+  background: #18181b;
+  color: #ffffff;
 }

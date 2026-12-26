@@ -8,8 +8,9 @@ const router = express.Router({ mergeParams: true });
 const supabase = require("../supabase");
 const authMiddleware = require("../middleware/authMiddleware");
 
-const BUCKET = "campusdrive-files";
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const logActivity = require("../services/activity");
+const { BUCKET, QUOTA_BYTES, FILE_TYPES } = require("../config");
+const MAX_FILE_SIZE = 2 * QUOTA_BYTES; // memory safety limit
 
 const ROLES = {
   OWNER: "owner",
@@ -191,14 +192,19 @@ router.post("/upload", upload.single("file"), async (req, res) => {
 
     const originalName = safeFileName(req.file.originalname);
 
+    // Check both the extension and the real first bytes of the file
+    const type = FILE_TYPES[originalName.split(".").pop().toLowerCase()];
+    if (!type || !req.file.buffer.toString("hex", 0, 4).startsWith(type.magic)) {
+      return res.status(400).json({ error: "Only valid PDF, PNG, JPG and DOCX files are allowed" });
+    }
+
     storagePath =
       `${organizationId}/${randomUUID()}-${originalName}`;
 
     const { error: uploadError } = await supabase.storage
       .from(BUCKET)
       .upload(storagePath, req.file.buffer, {
-        contentType:
-          req.file.mimetype || "application/octet-stream",
+        contentType: type.mime,
         upsert: false,
       });
 
@@ -209,24 +215,17 @@ router.post("/upload", upload.single("file"), async (req, res) => {
       });
     }
 
-    const { data: fileRecord, error: dbError } = await supabase
-      .from("files")
-      .insert([
-        {
-          organization_id: organizationId,
-          folder_id: folderId,
-          name: originalName,
-          storage_path: storagePath,
-          file_size: req.file.size,
-          mime_type:
-            req.file.mimetype || "application/octet-stream",
-          uploaded_by: req.user.id,
-        },
-      ])
-      .select(
-        "id, name, file_size, mime_type, created_at, uploaded_by, folder_id"
-      )
-      .single();
+    // The database checks the quota and saves the record in one step
+    const { data: result, error: dbError } = await supabase.rpc("add_file", {
+      p_org: organizationId,
+      p_folder: folderId,
+      p_name: originalName,
+      p_path: storagePath,
+      p_size: req.file.size,
+      p_type: type.mime,
+      p_user: req.user.id,
+      p_quota: QUOTA_BYTES,
+    });
 
     if (dbError) {
       console.error("File metadata insert error:", dbError);
@@ -240,9 +239,21 @@ router.post("/upload", upload.single("file"), async (req, res) => {
       });
     }
 
+    if (!result.ok) {
+      await supabase.storage.from(BUCKET).remove([storagePath]); // undo the upload
+      const mb = (bytes) => (bytes / 1024 / 1024).toFixed(2) + " MB";
+      return res.status(413).json({
+        error: `Quota exceeded. Used ${mb(result.used)}, remaining ${mb(QUOTA_BYTES - result.used)}, file ${mb(req.file.size)}`,
+        used: result.used,
+        quota: QUOTA_BYTES,
+        fileSize: req.file.size,
+      });
+    }
+
+    await logActivity(organizationId, req.user, "upload", originalName);
     return res.status(201).json({
       message: "File uploaded successfully",
-      file: fileRecord,
+      file: result.file,
     });
   } catch (error) {
     console.error("Upload exception:", error);
@@ -255,7 +266,7 @@ router.post("/upload", upload.single("file"), async (req, res) => {
 
     if (error.code === "LIMIT_FILE_SIZE") {
       return res.status(413).json({
-        error: "Maximum file size is 10 MB",
+        error: "File is larger than the whole 15 MB quota",
       });
     }
 
@@ -318,6 +329,7 @@ router.get("/:fileId/download", async (req, res) => {
       });
     }
 
+    await logActivity(organizationId, req.user, "download", file.name);
     return res.json({
       url: signed.signedUrl,
       expiresIn: 60,
@@ -359,7 +371,7 @@ router.delete("/:fileId", async (req, res) => {
 
     const { data: file, error: lookupError } = await supabase
       .from("files")
-      .select("id, storage_path, uploaded_by")
+      .select("id, name, storage_path, uploaded_by")
       .eq("id", fileId)
       .eq("organization_id", organizationId)
       .maybeSingle();
@@ -387,31 +399,24 @@ router.delete("/:fileId", async (req, res) => {
       });
     }
 
-    // Remove the object from the private storage bucket.
-    const { error: storageError } = await supabase.storage
-      .from(BUCKET)
-      .remove([file.storage_path]);
-
-    if (storageError) {
-      console.error("Storage delete error:", storageError);
-      return res.status(500).json({
-        error: "Could not delete file from storage",
-      });
-    }
-
+    // Delete the record first: quota is freed and share links are removed at once
     const { error: dbError } = await supabase
       .from("files")
       .delete()
       .eq("id", fileId)
       .eq("organization_id", organizationId);
-
     if (dbError) {
       console.error("Database delete error:", dbError);
-      return res.status(500).json({
-        error: "File object deleted but database record could not be removed",
-      });
+      return res.status(500).json({ error: "Could not delete file" });
     }
 
+    // Then remove the object from the private bucket
+    const { error: storageError } = await supabase.storage
+      .from(BUCKET)
+      .remove([file.storage_path]);
+    if (storageError) console.error("Orphaned object:", file.storage_path, storageError);
+
+    await logActivity(organizationId, req.user, "delete", file.name);
     return res.json({
       message: "File deleted successfully",
     });
